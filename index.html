@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NYC Neighborhood Explorer | MapLibre</title>
+
+  <!-- MapLibre GL JS official CDN quickstart -->
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@^6.22.0/dist/maplibre-gl.css" />
+  <!-- PMTiles protocol for MapLibre (exposes the global `pmtiles`). -->
+  <script src="https://unpkg.com/pmtiles@^4/dist/pmtiles.js"></script>
+  <script type="module">
+    import * as maplibregl from "https://unpkg.com/maplibre-gl@^6.22.0/dist/maplibre-gl.mjs";
+
+    // Vector tiles built with:
+    //   tippecanoe -o neighborhoods.pmtiles -l neighborhoods -Z8 -z12 ... -y name -y density
+    // Serve this folder with a server that supports HTTP range requests,
+    // e.g. `npx http-server -p 8080`, then open http://localhost:8080.
+    const PMTILES_URL = new URL("./neighborhoods.pmtiles", window.location.href).href;
+
+    // Register the pmtiles:// protocol once, before any source uses it.
+    const protocol = new pmtiles.Protocol();
+    maplibregl.addProtocol("pmtiles", protocol.tile);
+    const archive = new pmtiles.PMTiles(PMTILES_URL);
+    protocol.add(archive);
+
+    const SOURCE_ID = "nyc-neighborhoods";
+    // Must match the tippecanoe `-l` layer name (vector_layers[0].id in the archive).
+    const SOURCE_LAYER = "neighborhoods";
+    const FILL_ID = "neighborhood-fill";
+    const OUTLINE_ID = "neighborhood-outline";
+    const HOVER_ID = "neighborhood-hover";
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: "https://demotiles.maplibre.org/style.json",
+      center: [-73.97, 40.75],
+      zoom: 9.2,
+      pitch: 0,
+      maplibreLogo: true
+    });
+
+    map.addControl(new maplibregl.NavigationControl(), "top-right");
+    map.addControl(new maplibregl.ScaleControl({ unit: "imperial" }), "bottom-left");
+
+    const status = document.getElementById("status");
+    const colorPicker = document.getElementById("fill-color");
+    const filterSelect = document.getElementById("neighborhood-filter");
+
+    let hoveredFeatureId = null;
+
+    // Vector tiles are not held in memory like GeoJSON, so read the
+    // features from the tiles that are loaded now. A polygon can be split
+    // across tiles, so keep one entry per neighborhood name.
+    function getLoadedNeighborhoods() {
+      if (!map.getSource(SOURCE_ID)) return [];
+      const byName = new Map();
+      for (const feature of map.querySourceFeatures(SOURCE_ID, { sourceLayer: SOURCE_LAYER })) {
+        const key = feature.id ?? getName(feature.properties);
+        if (!byName.has(key)) byName.set(key, feature);
+      }
+      return [...byName.values()];
+    }
+
+    function setHover(id, value) {
+      // A vector source needs sourceLayer here, unlike a GeoJSON source.
+      map.setFeatureState(
+        { source: SOURCE_ID, sourceLayer: SOURCE_LAYER, id },
+        { hover: value }
+      );
+    }
+
+    function getName(properties = {}) {
+      return properties.ntaname ||
+             properties.name ||
+             properties.NTAName ||
+             properties.NAME ||
+             "Neighborhood";
+    }
+
+    function getDensity(properties = {}) {
+      const value = properties.density;
+      return value === undefined || value === null || value === ""
+        ? null
+        : Number(value);
+    }
+
+    function popupHTML(properties) {
+      const name = getName(properties);
+      const density = getDensity(properties);
+      const count = properties.hydrant_count;
+
+      // Use textContent below rather than inserting dataset text as HTML.
+      const wrapper = document.createElement("div");
+      wrapper.style.fontFamily = "Arial, sans-serif";
+      wrapper.style.minWidth = "190px";
+
+      const heading = document.createElement("strong");
+      heading.textContent = name;
+      heading.style.fontSize = "15px";
+      wrapper.appendChild(heading);
+
+      const detail = document.createElement("div");
+      detail.style.marginTop = "8px";
+      detail.style.lineHeight = "1.55";
+      if (density !== null && Number.isFinite(density)) {
+        detail.textContent = `Hydrant density: ${density.toFixed(1)} per sq. mi.`;
+      } else {
+        detail.textContent = "Neighborhood boundary";
+      }
+      wrapper.appendChild(detail);
+
+      if (count !== undefined && count !== null) {
+        const countLine = document.createElement("div");
+        countLine.textContent = `Hydrants: ${Number(count).toLocaleString()}`;
+        wrapper.appendChild(countLine);
+      }
+
+      return wrapper;
+    }
+
+    function applyFilter() {
+      if (!map.getLayer(FILL_ID)) return;
+
+      const mode = filterSelect.value;
+      if (mode === "all") {
+        map.setFilter(FILL_ID, null);
+        map.setFilter(OUTLINE_ID, null);
+        map.setFilter(HOVER_ID, null);
+        status.textContent = "Showing all neighborhoods.";
+        return;
+      }
+
+      const values = getLoadedNeighborhoods()
+        .map(feature => getDensity(feature.properties))
+        .filter(value => value !== null && Number.isFinite(value))
+        .sort((a, b) => a - b);
+
+      if (!values.length) {
+        status.textContent =
+          "Density filter becomes available once the neighborhood tiles have loaded.";
+        filterSelect.value = "all";
+        map.setFilter(FILL_ID, null);
+        map.setFilter(OUTLINE_ID, null);
+        map.setFilter(HOVER_ID, null);
+        return;
+      }
+
+      const median = values[Math.floor(values.length / 2)];
+      const expression = [">=", ["to-number", ["get", "density"]], median];
+      map.setFilter(FILL_ID, expression);
+      map.setFilter(OUTLINE_ID, expression);
+      map.setFilter(HOVER_ID, expression);
+      status.textContent = `Showing neighborhoods at or above median density (${median.toFixed(1)} per sq. mi.).`;
+    }
+
+    map.on("load", async () => {
+      try {
+        status.textContent = "Loading NYC neighborhood tiles…";
+
+        // The archive header holds the bounds, so the GeoJSON download is not needed.
+        const header = await archive.getHeader();
+
+        map.addSource(SOURCE_ID, {
+          type: "vector",
+          url: `pmtiles://${PMTILES_URL}`,
+          // tippecanoe wrote no feature IDs. Use the neighborhood name as the ID
+          // so hover feature-state works. promoteId is keyed by source layer.
+          promoteId: { [SOURCE_LAYER]: "name" }
+        });
+
+        map.addLayer({
+          id: FILL_ID,
+          type: "fill",
+          source: SOURCE_ID,
+          "source-layer": SOURCE_LAYER,
+          paint: {
+            "fill-color": colorPicker.value,
+            "fill-opacity": [
+              "case",
+              ["boolean", ["feature-state", "hover"], false],
+              0.88,
+              0.58
+            ]
+          }
+        });
+
+        map.addLayer({
+          id: OUTLINE_ID,
+          type: "line",
+          source: SOURCE_ID,
+          "source-layer": SOURCE_LAYER,
+          paint: {
+            "line-color": "#ffffff",
+            "line-width": 0.8,
+            "line-opacity": 0.9
+          }
+        });
+
+        map.addLayer({
+          id: HOVER_ID,
+          type: "line",
+          source: SOURCE_ID,
+          "source-layer": SOURCE_LAYER,
+          paint: {
+            "line-color": "#172554",
+            "line-width": 3,
+            "line-opacity": [
+              "case",
+              ["boolean", ["feature-state", "hover"], false],
+              1,
+              0
+            ]
+          }
+        });
+
+        // Fit the map to the tileset bounds stored in the PMTiles header.
+        const bounds = new maplibregl.LngLatBounds(
+          [header.minLon, header.minLat],
+          [header.maxLon, header.maxLat]
+        );
+        if (!bounds.isEmpty()) {
+          map.fitBounds(bounds, { padding: 55, maxZoom: 10.2, duration: 900 });
+        }
+
+        // Live fill-color control: changes the map immediately.
+        colorPicker.addEventListener("input", (event) => {
+          map.setPaintProperty(FILL_ID, "fill-color", event.target.value);
+        });
+
+        filterSelect.addEventListener("change", applyFilter);
+
+        // Hover highlight + pointer cursor. Bound to the fill layer ID so only
+        // neighborhood polygons react, not basemap features.
+        map.on("mousemove", FILL_ID, (event) => {
+          map.getCanvas().style.cursor = "pointer";
+          if (!event.features || event.features.length === 0) return;
+
+          const nextId = event.features[0].id;
+          if (nextId === undefined || nextId === hoveredFeatureId) return;
+
+          if (hoveredFeatureId !== null) setHover(hoveredFeatureId, false);
+          hoveredFeatureId = nextId;
+          setHover(hoveredFeatureId, true);
+        });
+
+        map.on("mouseleave", FILL_ID, () => {
+          map.getCanvas().style.cursor = "";
+          if (hoveredFeatureId !== null) setHover(hoveredFeatureId, false);
+          hoveredFeatureId = null;
+        });
+
+        // Click popup: name + density from the tile feature's properties.
+        map.on("click", FILL_ID, (event) => {
+          const feature = event.features && event.features[0];
+          if (!feature) return;
+
+          new maplibregl.Popup({ closeButton: true, maxWidth: "260px" })
+            .setLngLat(event.lngLat)
+            .setDOMContent(popupHTML(feature.properties || {}))
+            .addTo(map);
+        });
+
+        // Once the first tiles are drawn, report the count and check for density.
+        map.once("idle", () => {
+          const loaded = getLoadedNeighborhoods();
+          status.textContent =
+            `Loaded ${loaded.length} NYC neighborhoods from neighborhoods.pmtiles.`;
+
+          const hasDensity = loaded.some(
+            feature => getDensity(feature.properties) !== null
+          );
+          if (!hasDensity) {
+            filterSelect.querySelector('option[value="median"]').textContent =
+              "Above-median density (requires density in tiles)";
+          }
+        });
+      } catch (error) {
+        console.error(error);
+        status.textContent =
+          "Could not load the neighborhood tiles. Open DevTools → Console for details.";
+      }
+    });
+
+    map.on("error", (event) => {
+      if (event && event.error) console.error("MapLibre error:", event.error);
+    });
+  </script>
+
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; font-family: Inter, Arial, sans-serif; }
+    #map { position: absolute; inset: 0; }
+    .panel {
+      position: absolute; z-index: 2; top: 16px; left: 16px;
+      width: 285px; padding: 16px; border-radius: 13px;
+      background: rgba(255,255,255,.96); box-shadow: 0 5px 24px rgba(0,0,0,.16);
+      color: #172033;
+    }
+    .eyebrow { margin: 0 0 5px; color: #64748b; font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    h1 { margin: 0; font-size: 19px; line-height: 1.2; }
+    .subtitle { margin: 6px 0 14px; color: #64748b; font-size: 12px; line-height: 1.4; }
+    .control { margin-top: 12px; }
+    label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 650; }
+    input[type="color"] { width: 100%; height: 36px; padding: 3px; border: 1px solid #dbe2ea; border-radius: 7px; background: white; cursor: pointer; }
+    select { width: 100%; padding: 9px 10px; border: 1px solid #dbe2ea; border-radius: 7px; background: white; color: #172033; font-size: 12px; }
+    #status { margin: 12px 0 0; color: #64748b; font-size: 11px; line-height: 1.4; }
+    .hint { margin-top: 10px; padding-top: 10px; border-top: 1px solid #e8edf2; color: #64748b; font-size: 10px; line-height: 1.45; }
+    @media (max-width: 600px) { .panel { width: 230px; top: 10px; left: 10px; padding: 12px; } }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <section class="panel">
+    <p class="eyebrow">MapLibre GL JS demo</p>
+    <h1>NYC Neighborhoods</h1>
+    <p class="subtitle">Explore neighborhood boundaries. Change the map style, hover, and click a polygon.</p>
+
+    <div class="control">
+      <label for="fill-color">Neighborhood fill color</label>
+      <input id="fill-color" type="color" value="#2f80ed" />
+    </div>
+
+    <div class="control">
+      <label for="neighborhood-filter">Neighborhood filter</label>
+      <select id="neighborhood-filter">
+        <option value="all">All neighborhoods</option>
+        <option value="median">Above-median density</option>
+      </select>
+    </div>
+
+    <p id="status">Starting map…</p>
+    <div class="hint">Tip: change the color, hover over a neighborhood, then click a polygon to open its popup.</div>
+  </section>
+</body>
+</html>
